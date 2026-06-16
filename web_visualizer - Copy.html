@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>STM32 High-Speed Spectrogram</title>
+    <style>
+        body {
+            margin: 0;
+            background-color: #050505;
+            color: #00ffcc;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            display: flex;
+            flex-direction: column;
+            height: 100vh;
+            overflow: hidden;
+        }
+        header {
+            padding: 10px 20px;
+            background: #111;
+            display: flex;
+            align-items: center;
+            gap: 20px;
+            border-bottom: 1px solid #333;
+            flex-wrap: wrap;
+        }
+        button {
+            background: #00ffcc;
+            color: #000;
+            border: none;
+            padding: 8px 16px;
+            font-weight: bold;
+            cursor: pointer;
+            border-radius: 4px;
+        }
+        button:hover { background: #00cca3; }
+        button:disabled { background: #333; color: #666; cursor: default; }
+
+        .controls {
+            display: flex;
+            gap: 15px;
+            font-size: 12px;
+            align-items: center;
+            color: #aaa;
+        }
+        .controls label { display: flex; align-items: center; gap: 5px; }
+        .controls input { 
+            background: #222; 
+            border: 1px solid #444; 
+            color: #00ffcc; 
+            padding: 2px 5px;
+            width: 70px;
+        }
+        .controls input[type="range"] { width: 100px; }
+
+        main {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            padding: 5px;
+            gap: 5px;
+            position: relative;
+        }
+        .canvas-container {
+            position: relative;
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+        }
+        canvas {
+            width: 100%;
+            background: #000;
+            display: block;
+        }
+        #fftCanvas { height: 30%; border-bottom: 1px solid #222; }
+        #specCanvas { flex: 1; }
+        
+        .status { margin-left: auto; font-size: 12px; color: #666; }
+    </style>
+</head>
+<body>
+    <header>
+        <button id="connectBtn">CONNECT SERIAL</button>
+        <div class="controls">
+            <label>Sample Rate: <input type="number" id="sampleRate" value="160000"></label>
+            <label>Gain (dB): <input type="number" id="gainInput" value="0"></label>
+            <label>Min Freq (Hz): <input type="number" id="minFreq" value="1000"></label>
+            <label>Contrast: <input type="range" id="contrastInput" min="1" max="100" value="40"></label>
+        </div>
+        <div id="status" class="status">Disconnected</div>
+    </header>
+
+    <main>
+        <div class="canvas-container">
+            <canvas id="fftCanvas"></canvas>
+            <canvas id="specCanvas"></canvas>
+        </div>
+    </main>
+
+    <script>
+        // Magma Colormap Approximation
+        function getMagmaColor(v) {
+            v = Math.max(0, Math.min(1, v));
+            // Approximation of the Magma palette
+            const r = Math.pow(v, 1.2) * 255;
+            const g = Math.pow(v, 2.5) * 255;
+            const b = Math.pow(v, 4.0) * 255;
+            
+            // Add a bit of purple at the low end
+            const purpleShift = (1 - v) * 0.1;
+            return [
+                Math.min(255, r + purpleShift * 100),
+                g,
+                Math.min(255, b + purpleShift * 200),
+                255
+            ];
+        }
+
+        class FFT {
+            constructor(n) {
+                this.n = n;
+                this.m = Math.log2(n);
+                this.rev = new Int32Array(n);
+                for (let i = 0; i < n; i++) {
+                    let j = 0;
+                    for (let k = 0; k < this.m; k++) {
+                        j = (j << 1) | ((i >> k) & 1);
+                    }
+                    this.rev[i] = j;
+                }
+                this.sin = new Float32Array(n / 2);
+                this.cos = new Float32Array(n / 2);
+                for (let i = 0; i < n / 2; i++) {
+                    const alpha = (2 * Math.PI * i) / n;
+                    this.sin[i] = Math.sin(alpha);
+                    this.cos[i] = Math.cos(alpha);
+                }
+            }
+            forward(real, imag) {
+                const n = this.n;
+                for (let i = 0; i < n; i++) {
+                    if (i < this.rev[i]) {
+                        [real[i], real[this.rev[i]]] = [real[this.rev[i]], real[i]];
+                        [imag[i], imag[this.rev[i]]] = [imag[this.rev[i]], imag[i]];
+                    }
+                }
+                for (let size = 2; size <= n; size <<= 1) {
+                    const halfSize = size >> 1;
+                    const step = n / size;
+                    for (let i = 0; i < n; i += size) {
+                        for (let j = i, k = 0; j < i + halfSize; j++, k += step) {
+                            const l = j + halfSize;
+                            const tr = real[l] * this.cos[k] + imag[l] * this.sin[k];
+                            const ti = imag[l] * this.cos[k] - real[l] * this.sin[k];
+                            real[l] = real[j] - tr;
+                            imag[l] = imag[j] - ti;
+                            real[j] += tr;
+                            imag[j] += ti;
+                        }
+                    }
+                }
+            }
+        }
+
+        const WINDOW_SIZE = 1024;
+        const FFT_SIZE = WINDOW_SIZE;
+        const fft = new FFT(FFT_SIZE);
+        const hanningWindow = new Float32Array(FFT_SIZE);
+        for (let i = 0; i < FFT_SIZE; i++) {
+            hanningWindow[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (FFT_SIZE - 1)));
+        }
+
+        const connectBtn = document.getElementById('connectBtn');
+        const statusEl = document.getElementById('status');
+        const fftCanvas = document.getElementById('fftCanvas');
+        const specCanvas = document.getElementById('specCanvas');
+        const sampleRateInput = document.getElementById('sampleRate');
+        const fftCtx = fftCanvas.getContext('2d');
+        const specCtx = specCanvas.getContext('2d');
+
+        let port;
+        let reader;
+        let running = false;
+        let byteBuffer = new Uint8Array(0);
+
+        const real = new Float32Array(FFT_SIZE);
+        const imag = new Float32Array(FFT_SIZE);
+        const magnitudes = new Float32Array(FFT_SIZE / 2 + 1);
+
+        const offscreenCanvas = document.createElement('canvas');
+        const offscreenCtx = offscreenCanvas.getContext('2d');
+
+        function resize() {
+            const dpr = window.devicePixelRatio || 1;
+            fftCanvas.width = fftCanvas.clientWidth * dpr;
+            fftCanvas.height = fftCanvas.clientHeight * dpr;
+            specCanvas.width = specCanvas.clientWidth * dpr;
+            specCanvas.height = specCanvas.clientHeight * dpr;
+            offscreenCanvas.width = specCanvas.width;
+            offscreenCanvas.height = specCanvas.height;
+        }
+        window.addEventListener('resize', resize);
+        resize();
+
+        async function tryAutoConnect() {
+            const ports = await navigator.serial.getPorts();
+            if (ports.length > 0) {
+                statusEl.textContent = "Auto-reconnecting...";
+                await openPort(ports[0]);
+            }
+        }
+
+        async function openPort(selectedPort) {
+            try {
+                port = selectedPort;
+                await port.open({ baudRate: 2000000 });
+                connectBtn.disabled = true;
+                statusEl.textContent = "Connected";
+                running = true;
+                
+                port.addEventListener('disconnect', () => {
+                    running = false;
+                    connectBtn.disabled = false;
+                    statusEl.textContent = "Disconnected";
+                    tryAutoConnect();
+                });
+
+                readLoop();
+            } catch (err) {
+                console.error(err);
+                statusEl.textContent = "Error: " + err.message;
+            }
+        }
+
+        async function connect() {
+            try {
+                const selectedPort = await navigator.serial.requestPort();
+                await openPort(selectedPort);
+            } catch (err) {
+                console.error(err);
+            }
+        }
+
+        async function readLoop() {
+            reader = port.readable.getReader();
+            const gainInput = document.getElementById('gainInput');
+            const contrastInput = document.getElementById('contrastInput');
+            const minFreqInput = document.getElementById('minFreq');
+
+            while (running) {
+                try {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+
+                    let newBuffer = new Uint8Array(byteBuffer.length + value.length);
+                    newBuffer.set(byteBuffer);
+                    newBuffer.set(value, byteBuffer.length);
+                    byteBuffer = newBuffer;
+
+                    const bytesPerBlock = WINDOW_SIZE * 4;
+                    while (byteBuffer.length >= bytesPerBlock) {
+                        const block = byteBuffer.slice(0, bytesPerBlock);
+                        byteBuffer = byteBuffer.slice(bytesPerBlock);
+                        
+                        const intData = new Int32Array(block.buffer);
+                        for (let i = 0; i < FFT_SIZE; i++) {
+                            real[i] = intData[i] * hanningWindow[i];
+                            imag[i] = 0;
+                        }
+                        fft.forward(real, imag);
+                        for (let i = 0; i <= FFT_SIZE / 2; i++) {
+                            const mag = Math.sqrt(real[i] * real[i] + imag[i] * imag[i]);
+                            magnitudes[i] = 20 * Math.log10(mag + 1) + parseFloat(gainInput.value);
+                        }
+                        drawFFT(magnitudes, parseFloat(minFreqInput.value));
+                        drawSpectrogram(magnitudes, parseFloat(minFreqInput.value), parseFloat(contrastInput.value));
+                    }
+                } catch (err) {
+                    console.error("Read error:", err);
+                    break;
+                }
+            }
+            reader.releaseLock();
+        }
+
+        function drawFFT(data, minFreq) {
+            const sr = parseFloat(sampleRateInput.value);
+            fftCtx.fillStyle = '#000';
+            fftCtx.fillRect(0, 0, fftCanvas.width, fftCanvas.height);
+            
+            drawGrid(fftCtx, fftCanvas.width, fftCanvas.height, minFreq, sr);
+
+            fftCtx.strokeStyle = '#00ffcc';
+            fftCtx.lineWidth = 1.5;
+            fftCtx.beginPath();
+
+            const minIdx = Math.floor((minFreq / (sr / 2)) * (data.length - 1));
+            const width = fftCanvas.width;
+            const height = fftCanvas.height;
+
+            for (let i = minIdx; i < data.length; i++) {
+                const x = ((i - minIdx) / (data.length - 1 - minIdx)) * width;
+                const y = height - (data[i] / 260) * height;
+                if (i === minIdx) fftCtx.moveTo(x, y);
+                else fftCtx.lineTo(x, y);
+            }
+            fftCtx.stroke();
+        }
+
+        function drawGrid(ctx, width, height, minFreq, sr) {
+            const maxFreq = sr / 2;
+            const step = 10000; // 10kHz steps
+            ctx.strokeStyle = '#333';
+            ctx.fillStyle = '#666';
+            ctx.font = '10px monospace';
+            ctx.textAlign = 'center';
+
+            for (let f = 0; f <= maxFreq; f += step) {
+                if (f < minFreq) continue;
+                const x = ((f - minFreq) / (maxFreq - minFreq)) * width;
+                ctx.beginPath();
+                ctx.moveTo(x, 0);
+                ctx.lineTo(x, height);
+                ctx.stroke();
+                ctx.fillText((f / 1000) + 'k', x, height - 5);
+            }
+        }
+
+        function drawSpectrogram(data, minFreq, contrast) {
+            const sr = parseFloat(sampleRateInput.value);
+            offscreenCtx.drawImage(offscreenCanvas, 0, -1);
+            
+            const minIdx = Math.floor((minFreq / (sr / 2)) * (data.length - 1));
+            const width = offscreenCanvas.width;
+            const imageData = offscreenCtx.createImageData(width, 1);
+
+            for (let x = 0; x < width; x++) {
+                const freqRatio = x / width;
+                const dataIdx = minIdx + Math.floor(freqRatio * (data.length - 1 - minIdx));
+                const val = data[dataIdx];
+                
+                // Scale 120dB to 250dB range
+                let norm = (val - 120) / (250 - 120);
+                norm = Math.max(0, Math.min(1, norm));
+                norm = Math.pow(norm, contrast / 20);
+
+                const col = getMagmaColor(norm);
+                const offset = x * 4;
+                imageData.data[offset] = col[0];
+                imageData.data[offset + 1] = col[1];
+                imageData.data[offset + 2] = col[2];
+                imageData.data[offset + 3] = col[3];
+            }
+            offscreenCtx.putImageData(imageData, 0, offscreenCanvas.height - 1);
+            
+            specCtx.drawImage(offscreenCanvas, 0, 0);
+            
+            // Draw spectrogram grid
+            specCtx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
+            drawGrid(specCtx, specCanvas.width, specCanvas.height, minFreq, sr);
+        }
+
+        connectBtn.addEventListener('click', connect);
+        
+        // Auto connect on load if allowed
+        window.addEventListener('load', tryAutoConnect);
+
+    </script>
+</body>
+</html>

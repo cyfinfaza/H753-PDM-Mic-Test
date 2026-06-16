@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>STM32 PDM Mic Analyzer</title>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;700&family=JetBrains+Mono:wght@400;700&display=swap');
+
+        :root {
+            --bg-color: #0a0a0a;
+            --sidebar-bg: #141414;
+            --accent-color: #00ffcc;
+            --text-color: #e0e0e0;
+            --border-color: #2a2a2a;
+        }
+
+        body {
+            margin: 0;
+            background-color: var(--bg-color);
+            color: var(--text-color);
+            font-family: 'Inter', -apple-system, sans-serif;
+            display: flex;
+            height: 100vh;
+            overflow: hidden;
+        }
+
+        aside {
+            width: 300px;
+            background-color: var(--sidebar-bg);
+            border-right: 1px solid var(--border-color);
+            display: flex;
+            flex-direction: column;
+            padding: 20px;
+            box-sizing: border-box;
+            gap: 20px;
+            z-index: 100;
+        }
+
+        .status-badge {
+            font-size: 11px;
+            padding: 4px 8px;
+            border-radius: 4px;
+            background: #222;
+            color: #666;
+            display: block;
+            font-weight: bold;
+            text-align: center;
+            margin-top: -10px;
+        }
+        .status-badge.active {
+            background: rgba(0, 255, 204, 0.1);
+            color: var(--accent-color);
+        }
+
+        .section {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .section-title {
+            font-size: 11px;
+            text-transform: uppercase;
+            color: #666;
+            font-weight: 700;
+            letter-spacing: 0.5px;
+        }
+
+        .control-group {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        label {
+            font-size: 13px;
+            color: #aaa;
+        }
+
+        input[type="number"] {
+            background: #222;
+            border: 1px solid var(--border-color);
+            color: var(--accent-color);
+            padding: 8px;
+            border-radius: 4px;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 14px;
+        }
+
+        input[type="range"] {
+            width: 100%;
+            accent-color: var(--accent-color);
+        }
+
+        button#connectBtn {
+            background: var(--accent-color);
+            color: #000;
+            border: none;
+            padding: 12px;
+            font-weight: bold;
+            cursor: pointer;
+            border-radius: 4px;
+            font-size: 14px;
+        }
+        button#connectBtn:disabled { background: #333; color: #666; cursor: default; }
+
+        .info-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 8px;
+        }
+
+        .info-box {
+            background: #1c1c1c;
+            padding: 10px;
+            border-radius: 4px;
+            border: 1px solid var(--border-color);
+        }
+
+        .info-label {
+            font-size: 10px;
+            color: #555;
+            text-transform: uppercase;
+            margin-bottom: 4px;
+        }
+
+        .info-value {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 13px;
+            color: var(--accent-color);
+            white-space: nowrap;
+        }
+
+        main {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            min-width: 0;
+            position: relative;
+        }
+
+        .canvas-container {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            min-height: 0;
+        }
+
+        canvas {
+            width: 100%;
+            display: block;
+        }
+
+        #fftCanvas { height: 35%; border-bottom: 1px solid var(--border-color); }
+        #specCanvas { flex: 1; }
+
+    </style>
+</head>
+<body>
+    <aside>
+        <button id="connectBtn">CONNECT SERIAL</button>
+        <div id="statusBadge" class="status-badge">DISCONNECTED</div>
+
+        <div class="section">
+            <div class="section-title">Sampling</div>
+            <div class="control-group">
+                <label>Set Rate (Hz)</label>
+                <input type="number" id="baseSampleRate" value="160000">
+                <label style="display:flex; align-items:center; gap:8px;">
+                    <input type="checkbox" id="autoSR"> Auto Adjust
+                </label>
+            </div>
+        </div>
+
+        <div class="section">
+            <div class="section-title">Display</div>
+            <div class="control-group">
+                <label>Gain (dB)</label>
+                <input type="number" id="gainInput" value="0">
+                <label>Min Freq (Hz)</label>
+                <input type="number" id="minFreq" value="1000">
+                <label>Contrast</label>
+                <input type="range" id="contrastInput" min="1" max="100" value="50">
+            </div>
+        </div>
+
+        <div class="section">
+            <div class="section-title">Stats (20s Avg)</div>
+            <div class="info-grid">
+                <div class="info-box">
+                    <div class="info-label">Sample Rate</div>
+                    <div class="info-value" id="detSampleRate">---</div>
+                </div>
+                <div class="info-box">
+                    <div class="info-label">Bit Rate</div>
+                    <div class="info-value" id="bitRate">---</div>
+                </div>
+                <div class="info-box">
+                    <div class="info-label">Bin Width</div>
+                    <div class="info-value" id="binWidth">---</div>
+                </div>
+                <div class="info-box">
+                    <div class="info-label">Resolution</div>
+                    <div class="info-value">1024 pt</div>
+                </div>
+            </div>
+        </div>
+
+        <div class="section">
+            <div class="section-title">Cursor</div>
+            <div class="control-group">
+                <div class="info-box">
+                    <div class="info-label">Frequency</div>
+                    <div class="info-value" id="cursorFreq">--- Hz</div>
+                </div>
+                <div class="info-box">
+                    <div class="info-label">Magnitude</div>
+                    <div class="info-value" id="cursorMag">--- dB</div>
+                </div>
+            </div>
+        </div>
+    </aside>
+
+    <main id="interactionArea">
+        <div class="canvas-container">
+            <canvas id="fftCanvas"></canvas>
+            <canvas id="specCanvas"></canvas>
+        </div>
+    </main>
+
+    <script>
+        function getRainbowColor(v) {
+            v = Math.max(0, Math.min(1, v));
+            let r, g, b;
+            if (v < 0.2) { r = 0; g = 0; b = v * 5 * 128; }
+            else if (v < 0.4) { r = 0; g = (v-0.2) * 5 * 255; b = 128 + (v-0.2) * 5 * 127; }
+            else if (v < 0.6) { r = (v-0.4) * 5 * 255; g = 255; b = 255 - (v-0.4) * 5 * 255; }
+            else if (v < 0.8) { r = 255; g = 255 - (v-0.6) * 5 * 255; b = 0; }
+            else { r = 255; g = (v-0.8) * 5 * 255; b = (v-0.8) * 5 * 255; }
+            return [r, g, b, 255];
+        }
+
+        class FFT {
+            constructor(n) {
+                this.n = n; this.m = Math.log2(n);
+                this.rev = new Int32Array(n);
+                for (let i = 0; i < n; i++) {
+                    let j = 0;
+                    for (let k = 0; k < this.m; k++) j = (j << 1) | ((i >> k) & 1);
+                    this.rev[i] = j;
+                }
+                this.sin = new Float32Array(n / 2); this.cos = new Float32Array(n / 2);
+                for (let i = 0; i < n / 2; i++) {
+                    const a = (2 * Math.PI * i) / n;
+                    this.sin[i] = Math.sin(a); this.cos[i] = Math.cos(a);
+                }
+            }
+            forward(real, imag) {
+                const n = this.n;
+                for (let i = 0; i < n; i++) {
+                    if (i < this.rev[i]) {
+                        [real[i], real[this.rev[i]]] = [real[this.rev[i]], real[i]];
+                        [imag[i], imag[this.rev[i]]] = [imag[this.rev[i]], imag[i]];
+                    }
+                }
+                for (let s = 2; s <= n; s <<= 1) {
+                    const hs = s >> 1, st = n / s;
+                    for (let i = 0; i < n; i += s) {
+                        for (let j = i, k = 0; j < i + hs; j++, k += st) {
+                            const l = j + hs;
+                            const tr = real[l] * this.cos[k] + imag[l] * this.sin[k];
+                            const ti = imag[l] * this.cos[k] - real[l] * this.sin[k];
+                            real[l] = real[j] - tr; imag[l] = imag[j] - ti;
+                            real[j] += tr; imag[j] += ti;
+                        }
+                    }
+                }
+            }
+        }
+
+        const WINDOW_SIZE = 1024;
+        const fft = new FFT(WINDOW_SIZE);
+        const hanning = new Float32Array(WINDOW_SIZE);
+        for (let i = 0; i < WINDOW_SIZE; i++) hanning[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (WINDOW_SIZE - 1)));
+
+        const connectBtn = document.getElementById('connectBtn');
+        const statusBadge = document.getElementById('statusBadge');
+        const detSREl = document.getElementById('detSampleRate');
+        const bitRateEl = document.getElementById('bitRate');
+        const binWidthEl = document.getElementById('binWidth');
+        const cursorFreqEl = document.getElementById('cursorFreq');
+        const cursorMagEl = document.getElementById('cursorMag');
+        const fftCanvas = document.getElementById('fftCanvas');
+        const specCanvas = document.getElementById('specCanvas');
+        const interactionArea = document.getElementById('interactionArea');
+
+        const fftCtx = fftCanvas.getContext('2d');
+        const specCtx = specCanvas.getContext('2d');
+        const offscreenCanvas = document.createElement('canvas');
+        const offscreenCtx = offscreenCanvas.getContext('2d');
+
+        let port, reader, running = false, byteBuffer = new Uint8Array(0);
+        let currentSampleRate = 160000;
+        let lastMagnitudes = new Float32Array(WINDOW_SIZE / 2 + 1);
+        let mouseX = -1, mouseY = -1;
+        let filteredCursorMag = 0;
+
+        // Statistics history (20 seconds)
+        let totalSamples = 0, totalBytes = 0, startTime = 0;
+        const srHistory = []; 
+        const brHistory = [];
+
+        function resize() {
+            const dpr = window.devicePixelRatio || 1;
+            const w = interactionArea.clientWidth;
+            const h = interactionArea.clientHeight;
+            fftCanvas.width = w * dpr;
+            fftCanvas.height = (h * 0.35) * dpr;
+            specCanvas.width = w * dpr;
+            specCanvas.height = (h * 0.65) * dpr;
+            offscreenCanvas.width = specCanvas.width;
+            offscreenCanvas.height = specCanvas.height;
+            
+            // Clear to black to prevent garbage
+            offscreenCtx.fillStyle = '#000';
+            offscreenCtx.fillRect(0, 0, offscreenCanvas.width, offscreenCanvas.height);
+        }
+        window.addEventListener('resize', resize);
+        resize();
+
+        async function tryAutoConnect() {
+            if (running) return;
+            const ports = await navigator.serial.getPorts();
+            if (ports.length > 0) {
+                await openPort(ports[ports.length - 1]);
+            }
+        }
+
+        async function openPort(selectedPort) {
+            try {
+                port = selectedPort;
+                await port.open({ baudRate: 2000000 });
+                connectBtn.disabled = true;
+                statusBadge.textContent = "CONNECTED";
+                statusBadge.classList.add("active");
+                running = true;
+                startTime = performance.now();
+                totalSamples = 0;
+                totalBytes = 0;
+                
+                port.addEventListener('disconnect', () => {
+                    running = false;
+                    connectBtn.disabled = false;
+                    statusBadge.textContent = "DISCONNECTED";
+                    statusBadge.classList.remove("active");
+                });
+                
+                readLoop();
+            } catch (err) { 
+                running = false;
+                connectBtn.disabled = false;
+            }
+        }
+
+        setInterval(tryAutoConnect, 2000);
+
+        connectBtn.addEventListener('click', async () => {
+            try { await openPort(await navigator.serial.requestPort()); } catch(e){}
+        });
+
+        async function readLoop() {
+            reader = port.readable.getReader();
+            const real = new Float32Array(WINDOW_SIZE);
+            const imag = new Float32Array(WINDOW_SIZE);
+
+            while (running) {
+                try {
+                    // Use a slightly different approach for background stability:
+                    // If the browser throttles, the reader.read() will accumulate data.
+                    // We need to process it all once we wake up.
+                    const { value, done } = await reader.read();
+                    if (done) break;
+
+                    totalBytes += value.length;
+                    
+                    // Fast accumulation
+                    let newBuffer = new Uint8Array(byteBuffer.length + value.length);
+                    newBuffer.set(byteBuffer);
+                    newBuffer.set(value, byteBuffer.length);
+                    byteBuffer = newBuffer;
+
+                    // Only update the display logic if the tab is visible to save CPU,
+                    // but ALWAYS consume the serial buffer to prevent backpressure/sagging.
+                    const isVisible = document.visibilityState === 'visible';
+
+                    while (byteBuffer.length >= WINDOW_SIZE * 4) {
+                        const block = byteBuffer.slice(0, WINDOW_SIZE * 4);
+                        byteBuffer = byteBuffer.slice(WINDOW_SIZE * 4);
+                        totalSamples += WINDOW_SIZE;
+
+                        // Stats calculation - always run this to keep tracking accurate
+                        const now = performance.now();
+                        const elapsed = (now - startTime) / 1000;
+                        if (elapsed >= 1.0) {
+                            const instantSR = Math.round(totalSamples / elapsed);
+                            const instantBR = (totalBytes * 8) / elapsed;
+                            srHistory.push(instantSR);
+                            brHistory.push(instantBR);
+                            if (srHistory.length > 20) { srHistory.shift(); brHistory.shift(); }
+                            const avgSR = Math.round(srHistory.reduce((a,b)=>a+b,0) / srHistory.length);
+                            const avgBR = brHistory.reduce((a,b)=>a+b,0) / brHistory.length;
+                            
+                            detSREl.textContent = avgSR.toLocaleString() + " Hz";
+                            bitRateEl.textContent = (avgBR / 1e6).toFixed(2) + " Mbps";
+                            
+                            if (document.getElementById('autoSR').checked) {
+                                currentSampleRate = avgSR;
+                            } else {
+                                currentSampleRate = parseFloat(document.getElementById('baseSampleRate').value);
+                            }
+                            binWidthEl.textContent = (currentSampleRate / WINDOW_SIZE).toFixed(1) + " Hz";
+                            
+                            startTime = now; totalSamples = 0; totalBytes = 0;
+                        }
+
+                        // Rendering - only if visible
+                        if (isVisible) {
+                            const intData = new Int32Array(block.buffer);
+                            for (let i = 0; i < WINDOW_SIZE; i++) {
+                                real[i] = intData[i] * hanning[i]; imag[i] = 0;
+                            }
+                            fft.forward(real, imag);
+                            const gain = parseFloat(document.getElementById('gainInput').value);
+                            for (let i = 0; i <= WINDOW_SIZE / 2; i++) {
+                                const mag = Math.sqrt(real[i]*real[i] + imag[i]*imag[i]);
+                                lastMagnitudes[i] = 20 * Math.log10(mag + 1) + gain;
+                            }
+                            
+                            const minF = parseFloat(document.getElementById('minFreq').value);
+                            const contrast = parseFloat(document.getElementById('contrastInput').value);
+                            renderFrame(lastMagnitudes, minF, contrast);
+                        }
+                    }
+                } catch (err) { break; }
+            }
+            if (reader) reader.releaseLock();
+        }
+
+        function renderFrame(data, minFreq, contrast) {
+            drawFFT(data, minFreq);
+            drawSpectrogram(data, minFreq, contrast);
+            drawOverlays(data, minFreq);
+        }
+
+        function drawFFT(data, minFreq) {
+            const dpr = window.devicePixelRatio || 1;
+            fftCtx.fillStyle = '#000';
+            fftCtx.fillRect(0, 0, fftCanvas.width, fftCanvas.height);
+            fftCtx.strokeStyle = '#00ffcc';
+            fftCtx.lineWidth = 1.5 * dpr;
+            fftCtx.beginPath();
+            const minIdx = Math.floor((minFreq / (currentSampleRate / 2)) * (data.length - 1));
+            const w = fftCanvas.width, h = fftCanvas.height;
+            for (let i = minIdx; i < data.length; i++) {
+                const x = ((i - minIdx) / (data.length - 1 - minIdx)) * w;
+                const y = h - (data[i] / 260) * h;
+                if (i === minIdx) fftCtx.moveTo(x, y); else fftCtx.lineTo(x, y);
+            }
+            fftCtx.stroke();
+        }
+
+        function drawSpectrogram(data, minFreq, contrast) {
+            offscreenCtx.drawImage(offscreenCanvas, 0, -1);
+            const minIdx = Math.floor((minFreq / (currentSampleRate / 2)) * (data.length - 1));
+            const w = offscreenCanvas.width;
+            const imgData = offscreenCtx.createImageData(w, 1);
+            for (let x = 0; x < w; x++) {
+                const fRatio = x / w;
+                const dataIdx = minIdx + Math.floor(fRatio * (data.length - 1 - minIdx));
+                const val = data[dataIdx];
+                let norm = (val - 120) / (250 - 120);
+                norm = Math.max(0, Math.min(1, norm));
+                norm = Math.pow(norm, contrast / 25); 
+                const col = getRainbowColor(norm);
+                const o = x * 4;
+                imgData.data[o] = col[0]; imgData.data[o+1] = col[1];
+                imgData.data[o+2] = col[2]; imgData.data[o+3] = col[3];
+            }
+            offscreenCtx.putImageData(imgData, 0, offscreenCanvas.height - 1);
+            specCtx.drawImage(offscreenCanvas, 0, 0);
+        }
+
+        function drawOverlays(data, minFreq) {
+            const dpr = window.devicePixelRatio || 1;
+            const maxF = currentSampleRate / 2;
+            [fftCtx, specCtx].forEach(ctx => {
+                const isFFT = (ctx === fftCtx);
+                const h = isFFT ? fftCanvas.height : specCanvas.height;
+                const w = fftCanvas.width;
+                ctx.save();
+                ctx.strokeStyle = isFFT ? '#222' : 'rgba(255,255,255,0.15)';
+                ctx.fillStyle = '#666';
+                ctx.font = `bold ${12 * dpr}px 'JetBrains Mono'`;
+                ctx.textAlign = 'center';
+                for (let f = 0; f <= maxF; f += 10000) {
+                    if (f < minFreq) continue;
+                    const x = ((f - minFreq) / (maxF - minFreq)) * w;
+                    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+                    ctx.fillText((f / 1000) + 'k', x, h - 10 * dpr);
+                }
+                if (isFFT) {
+                    ctx.textAlign = 'left';
+                    for (let db = 40; db < 260; db += 40) {
+                        const y = h - (db / 260) * h;
+                        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+                        ctx.fillText(db + 'dB', 8 * dpr, y - 6 * dpr);
+                    }
+                }
+                ctx.restore();
+            });
+
+            if (mouseX >= 0) {
+                const mx = mouseX * dpr;
+                const fRatio = mouseX / interactionArea.clientWidth;
+                const freq = minFreq + fRatio * (maxF - minFreq);
+                const minIdx = Math.floor((minFreq / maxF) * (data.length - 1));
+                const dataIdx = minIdx + Math.round(fRatio * (data.length - 1 - minIdx));
+                const rawMag = data[dataIdx] || 0;
+                filteredCursorMag = filteredCursorMag * 0.9 + rawMag * 0.1;
+                cursorFreqEl.textContent = Math.round(freq).toLocaleString() + " Hz";
+                cursorMagEl.textContent = filteredCursorMag.toFixed(1) + " dB";
+                [fftCtx, specCtx].forEach(ctx => {
+                    ctx.setLineDash([6, 6]);
+                    ctx.strokeStyle = 'rgba(255, 255, 255, 0.6)';
+                    ctx.lineWidth = 1 * dpr;
+                    ctx.beginPath();
+                    ctx.moveTo(mx, 0); ctx.lineTo(mx, 2000);
+                    ctx.stroke();
+                    ctx.setLineDash([]);
+                });
+            } else {
+                cursorFreqEl.textContent = "--- Hz";
+                cursorMagEl.textContent = "--- dB";
+            }
+        }
+
+        interactionArea.addEventListener('mousemove', (e) => {
+            const rect = interactionArea.getBoundingClientRect();
+            mouseX = e.clientX - rect.left;
+        });
+        interactionArea.addEventListener('mouseleave', () => { mouseX = -1; });
+        
+        window.addEventListener('load', tryAutoConnect);
+    </script>
+</body>
+</html>
